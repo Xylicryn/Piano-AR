@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Table Piano</title>
+<style>
+body{margin:0;background:#111;color:#eee;font:15px system-ui;text-align:center}
+canvas{max-width:100%;max-height:70vh;touch-action:none}
+.bar{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;padding:8px;align-items:center}
+button,label{background:#2a2a2a;color:#eee;border:0;border-radius:8px;padding:9px 12px}
+</style></head><body>
+<div class="bar">
+<button id="start">Start camera</button><button id="flip">Switch camera</button>
+<button id="mirror">Mirror</button><button id="turn">Turn keys 180°</button>
+<button id="edit">Lock piano</button><button id="reset">Reset shape</button>
+</div>
+<div class="bar">
+<label>White keys <input id="keys" type="range" min="3" max="15" value="8"></label>
+<label>Tap sensitivity <input id="sens" type="range" min="1" max="10" value="5"></label>
+</div>
+<div id="msg">Press Start camera. Drag the yellow corners to fit your table; drag inside the piano to move it.</div>
+<canvas id="c" width="640" height="480"></canvas>
+<script type="module">
+const $=id=>document.getElementById(id), c=$('c'), g=c.getContext('2d'), video=document.createElement('video');
+video.playsInline=true; video.muted=true;
+let facing='environment', mirror=false, turned=false, editing=true, stream, tracker, audio, quad, drag, running=false;
+const lit=new Map(), fingers=new Map(), TIPS=[4,8,12,16,20];
+const defaultQuad=()=>{const w=c.width,h=c.height;return [[w*.2,h*.55],[w*.8,h*.55],[w*.92,h*.85],[w*.08,h*.85]]};
+try{const s=JSON.parse(localStorage.tablePiano);quad=s.q;c.width=s.w;c.height=s.h}catch{}
+quad||=defaultQuad();
+const save=()=>{try{localStorage.tablePiano=JSON.stringify({q:quad,w:c.width,h:c.height})}catch{}};
+
+// Perspective mapping: piano square (u,v in 0..1) <-> the 4 corners on screen
+function homography(q){
+  const [[x0,y0],[x1,y1],[x2,y2],[x3,y3]]=q, dx1=x1-x2,dx2=x3-x2,dy1=y1-y2,dy2=y3-y2,
+  sx=x0-x1+x2-x3, sy=y0-y1+y2-y3, d=dx1*dy2-dx2*dy1,
+  a31=(sx*dy2-dx2*sy)/d, a32=(dx1*sy-sx*dy1)/d;
+  return [x1-x0+a31*x1, x3-x0+a32*x3, x0, y1-y0+a31*y1, y3-y0+a32*y3, y0, a31, a32, 1];
+}
+const apply=(m,x,y)=>{const w=m[6]*x+m[7]*y+m[8];return [(m[0]*x+m[1]*y+m[2])/w,(m[3]*x+m[4]*y+m[5])/w]};
+function invert(m){const [a,b,cc,d,e,f,gg,h,i]=m;return [e*i-f*h,cc*h-b*i,b*f-cc*e,f*gg-d*i,a*i-cc*gg,cc*d-a*f,d*h-e*gg,b*gg-a*h,a*e-b*d]}
+
+function layout(){
+  const n=+$('keys').value, keys=[], steps=[0,2,4,5,7,9,11];
+  for(let i=0;i<n;i++){
+    const semi=12*Math.floor(i/7)+steps[i%7];
+    keys.push({semi,u0:i/n,u1:(i+1)/n,v1:1,black:false});
+    if(i<n-1&&![2,6].includes(i%7)) keys.push({semi:semi+1,u0:(i+.68)/n,u1:(i+1.32)/n,v1:.6,black:true});
+  }
+  return keys.sort((a,b)=>a.black-b.black);
+}
+function keyAt(p){
+  let [u,v]=apply(invert(homography(quad)),p[0],p[1]);
+  if(turned){u=1-u;v=1-v}
+  if(u<0||u>1||v<0||v>1)return;
+  return layout().reverse().find(k=>u>=k.u0&&u<=k.u1&&v<=k.v1);
+}
+function play(semi){
+  const t=audio.currentTime, f=261.63*2**(semi/12);
+  [[1,.35],[2,.1],[3,.04]].forEach(([h,vol])=>{
+    const o=audio.createOscillator(), a=audio.createGain();
+    o.frequency.value=f*h; a.gain.setValueAtTime(0,t); a.gain.linearRampToValueAtTime(vol,t+.008);
+    a.gain.exponentialRampToValueAtTime(.001,t+1.2); o.connect(a).connect(audio.destination); o.start(t); o.stop(t+1.3);
+  });
+  lit.set(semi,performance.now()+200);
+}
+
+// A tap = fingertip moves down quickly, then stops
+function detect(hands,now){
+  const seen=new Set();
+  hands.forEach(({pts,side})=>{
+    const size=Math.hypot(pts[0][0]-pts[9][0],pts[0][1]-pts[9][1])||1;
+    TIPS.forEach(i=>{
+      const id=side+i, p=pts[i], s=fingers.get(id); seen.add(id);
+      if(!s){fingers.set(id,{p,t:now,armed:false,peak:0,last:0});return}
+      const dt=(now-s.t)/1000; if(dt<=0)return;
+      const vy=(p[1]-s.p[1])/size/dt, th=2.4-$('sens').value*.2;
+      if(vy>th){s.armed=true;s.peak=Math.max(s.peak,vy);s.when=now}
+      else if(s.armed&&vy<s.peak*.3){
+        if(now-s.when<200&&now-s.last>220){const k=keyAt(p); if(k){play(k.semi);s.last=now}}
+        s.armed=false;s.peak=0;
+      }
+      s.p=p;s.t=now;
+    });
+  });
+  for(const id of fingers.keys()) if(!seen.has(id)) fingers.delete(id);
+}
+
+function drawPiano(){
+  const m=homography(quad), now=performance.now();
+  const poly=(pts,fill)=>{g.beginPath();pts.forEach((p,i)=>i?g.lineTo(...p):g.moveTo(...p));g.closePath();g.fillStyle=fill;g.fill();g.strokeStyle='#000';g.lineWidth=2;g.stroke()};
+  for(const k of layout()){
+    const pts=[[k.u0,0],[k.u1,0],[k.u1,k.v1],[k.u0,k.v1]].map(([u,v])=>turned?apply(m,1-u,1-v):apply(m,u,v));
+    poly(pts,lit.get(k.semi)>now?'rgba(0,200,255,.85)':k.black?'rgba(10,10,10,.8)':'rgba(255,255,255,.45)');
+  }
+  if(editing) quad.forEach(([x,y])=>{g.beginPath();g.arc(x,y,c.width/45,0,7);g.fillStyle='#fd0';g.fill()});
+}
+let lastFrame=-1, hands=[];
+function loop(){
+  g.fillStyle='#222';g.fillRect(0,0,c.width,c.height);
+  if(running&&video.readyState>=2){
+    g.save(); if(mirror){g.translate(c.width,0);g.scale(-1,1)} g.drawImage(video,0,0,c.width,c.height); g.restore();
+    if(tracker&&video.currentTime!==lastFrame){
+      lastFrame=video.currentTime; const now=performance.now(), r=tracker.detectForVideo(video,now);
+      hands=r.landmarks.map((l,i)=>({side:r.handedness[i][0].categoryName,pts:l.map(p=>[(mirror?1-p.x:p.x)*c.width,p.y*c.height])}));
+      detect(hands,now);
+    }
+  }
+  drawPiano();
+  hands.forEach(h=>TIPS.forEach(i=>{g.beginPath();g.arc(...h.pts[i],6,0,7);g.fillStyle='#f36';g.fill()}));
+  requestAnimationFrame(loop);
+}
+async function camera(){
+  stream?.getTracks().forEach(t=>t.stop());
+  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:640},height:{ideal:480}}});
+  video.srcObject=stream; await video.play();
+  const w=video.videoWidth,h=video.videoHeight;
+  quad=quad.map(([x,y])=>[x*w/c.width,y*h/c.height]); c.width=w;c.height=h; running=true;
+}
+$('start').onclick=async()=>{
+  audio||=new AudioContext(); audio.resume();
+  try{
+    $('msg').textContent='Starting camera…'; await camera();
+    if(!tracker){
+      $('msg').textContent='Loading hand tracking (needs internet)…';
+      const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+      const {HandLandmarker,FilesetResolver}=await import(base+'/vision_bundle.mjs');
+      tracker=await HandLandmarker.createFromOptions(await FilesetResolver.forVisionTasks(base+'/wasm'),{
+        baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'},
+        runningMode:'VIDEO',numHands:2});
+    }
+    $('msg').textContent='Ready. Fit the corners, lock the piano, then tap.';
+  }catch(e){$('msg').textContent='Could not start: '+e.message}
+};
+$('flip').onclick=async()=>{facing=facing==='user'?'environment':'user';mirror=facing==='user';if(running)try{await camera()}catch(e){$('msg').textContent=e.message}};
+$('mirror').onclick=()=>mirror=!mirror;
+$('turn').onclick=()=>turned=!turned;
+$('edit').onclick=()=>{editing=!editing;$('edit').textContent=editing?'Lock piano':'Edit piano'};
+$('reset').onclick=()=>{quad=defaultQuad();save()};
+const pos=e=>{const r=c.getBoundingClientRect();return [(e.clientX-r.left)*c.width/r.width,(e.clientY-r.top)*c.height/r.height]};
+c.onpointerdown=e=>{
+  if(!editing)return; const p=pos(e);
+  const i=quad.findIndex(q=>Math.hypot(q[0]-p[0],q[1]-p[1])<c.width/14);
+  if(i>=0)drag={i,p}; else if(keyAt(p))drag={i:-1,p};
+  if(drag)c.setPointerCapture(e.pointerId);
+};
+c.onpointermove=e=>{
+  if(!drag)return; const p=pos(e),dx=p[0]-drag.p[0],dy=p[1]-drag.p[1]; drag.p=p;
+  const next=quad.map((q,i)=>drag.i<0||drag.i===i?[q[0]+dx,q[1]+dy]:q);
+  // keep the shape convex so the keys never fold over
+  if(next.every((a,i)=>{const b=next[(i+1)%4],d=next[(i+2)%4];return (b[0]-a[0])*(d[1]-b[1])-(b[1]-a[1])*(d[0]-b[0])>100}))quad=next;
+};
+c.onpointerup=c.onpointercancel=()=>{drag=null;save()};
+loop();
+</script></body></html>
